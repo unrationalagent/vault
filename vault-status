@@ -1,0 +1,35 @@
+#!/bin/sh
+# vault-status - report the state of the encrypted data volume.
+#
+# Root-owned helper, run as: sudo -n /usr/local/bin/vault-status
+set -u
+PATH=/usr/bin:/usr/sbin:/bin:/sbin
+
+NAME=cryptdata
+MNT=/mnt/data
+
+suspended() {
+    k=$(lsblk -no KNAME "/dev/mapper/$NAME" 2>/dev/null)
+    [ -n "$k" ] && [ "$(cat "/sys/block/$k/dm/suspended" 2>/dev/null)" = 1 ]
+}
+
+if ! cryptsetup status "$NAME" >/dev/null 2>&1; then
+    echo "locked:      no /dev/mapper/$NAME"
+    echo "not mounted: $MNT"
+    exit 0
+fi
+
+if suspended; then
+    echo "SUSPENDED:   key wiped, I/O frozen - run: vault resume"
+else
+    echo "unlocked:    /dev/mapper/$NAME"
+fi
+
+if mountpoint -q "$MNT"; then
+    echo "mounted:     $MNT"
+    echo "options:     $(findmnt -no OPTIONS "$MNT")"
+    # statfs on a frozen device can block, so only size it when live
+    suspended || df -hT "$MNT"
+else
+    echo "not mounted: $MNT"
+fi

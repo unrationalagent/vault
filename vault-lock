@@ -1,0 +1,154 @@
+#!/bin/sh
+# vault-lock [--force] - close the encrypted data volume.
+#
+# Root-owned helper, installed to /usr/local/bin/vault-lock and run as:
+#     sudo -n /usr/local/bin/vault-lock
+#     sudo -n /usr/local/bin/vault-lock --force
+#
+# Without --force (panic button, non-destructive):
+#   1. clean umount + close           -> key destroyed, mount and cache dropped
+#   2. cryptsetup luksSuspend         -> key wiped even if files are open; the
+#                                        mount is kept so 'vault resume' works
+#
+# With --force (something is holding the mount):
+#   1. SIGTERM then SIGKILL every process whose cwd or open files are under
+#      /mnt/data - a shell cd'd into the volume is exactly this case
+#   2. clean umount + close
+#   3. umount -l + dmsetup remove -f if the kernel still refuses
+#   4. if the mapping is already suspended, detach + force-remove directly
+#      (a suspended device cannot be unmounted, every I/O would block)
+#
+# --force discards unsaved work in the processes it kills. That is the point.
+set -u
+PATH=/usr/bin:/usr/sbin:/bin:/sbin
+
+NAME=cryptdata
+MNT=/mnt/data
+FORCE=0
+
+case "${1:-}" in
+    "") ;;
+    --force|-f) FORCE=1 ;;
+    *) echo "usage: vault-lock [--force]" >&2; exit 2 ;;
+esac
+
+suspended() {
+    k=$(lsblk -no KNAME "/dev/mapper/$NAME" 2>/dev/null)
+    [ -n "$k" ] && [ "$(cat "/sys/block/$k/dm/suspended" 2>/dev/null)" = 1 ]
+}
+
+wait_gone() {
+    i=0
+    while cryptsetup status "$NAME" >/dev/null 2>&1 && [ "$i" -lt 20 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    ! cryptsetup status "$NAME" >/dev/null 2>&1
+}
+
+# PIDs that hold the mount as cwd or through an open file. Never list PID 1,
+# this script, or the sudo process that spawned it.
+pids_using() {
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        [ "$pid" = 1 ] && continue
+        [ "$pid" = "$$" ] && continue
+        [ "$pid" = "$PPID" ] && continue
+
+        t=$(readlink "$p/cwd" 2>/dev/null) || t=
+        case "$t" in
+            "$MNT"|"$MNT"/*) echo "$pid"; continue ;;
+        esac
+
+        for f in "$p"/fd/*; do
+            t=$(readlink "$f" 2>/dev/null) || continue
+            case "$t" in
+                "$MNT"|"$MNT"/*) echo "$pid"; break ;;
+            esac
+        done
+    done
+}
+
+kill_holders() {
+    for sig in TERM KILL; do
+        pids=$(pids_using)
+        [ -z "$pids" ] && return 0
+        # shellcheck disable=SC2086  # word splitting is intended
+        echo "vault-lock: SIG$sig -> $(echo $pids)"
+        # shellcheck disable=SC2086
+        kill -"$sig" $pids 2>/dev/null
+        sleep 1
+    done
+    return 0
+}
+
+# --- suspended device ------------------------------------------------------
+# Cannot umount it: every I/O blocks. Detach the namespace entry and destroy
+# the mapping instead. The key is already gone at this point.
+if suspended; then
+    if [ "$FORCE" = 0 ]; then
+        echo "vault-lock: already suspended (key wiped); use: vault resume"
+        exit 0
+    fi
+    echo "vault-lock: suspended; killing holders, detaching, force-removing ..."
+    # A shell parked at a prompt still pins the superblock through its cwd.
+    # Killing it is safe here; processes stuck in uninterruptible I/O will not
+    # die until the device is resumed, hence the hint below.
+    kill_holders
+    umount -l "$MNT" 2>/dev/null
+    dmsetup remove -f "$NAME" 2>/dev/null
+    if wait_gone; then
+        echo "vault-lock: closed (forced from suspended state)"
+        exit 0
+    fi
+    echo "vault-lock: FAILED - mapping still active (a process is stuck in I/O)." >&2
+    echo "vault-lock: run 'vault resume', then 'vault force' again." >&2
+    exit 1
+fi
+
+if ! cryptsetup status "$NAME" >/dev/null 2>&1; then
+    echo "vault-lock: already closed"
+    exit 0
+fi
+
+# --- force: remove the blockers first --------------------------------------
+if [ "$FORCE" = 1 ]; then
+    kill_holders
+fi
+
+# --- clean path ------------------------------------------------------------
+if mountpoint -q "$MNT"; then
+    if umount "$MNT" 2>/dev/null; then
+        if cryptsetup close "$NAME" 2>/dev/null; then
+            echo "vault-lock: closed"
+            exit 0
+        fi
+    fi
+else
+    if cryptsetup close "$NAME" 2>/dev/null; then
+        echo "vault-lock: closed"
+        exit 0
+    fi
+fi
+
+# --- force fallback: detach and destroy ------------------------------------
+if [ "$FORCE" = 1 ]; then
+    echo "vault-lock: kernel still busy; detaching and force-removing ..."
+    umount -l "$MNT" 2>/dev/null
+    cryptsetup close "$NAME" 2>/dev/null || dmsetup remove -f "$NAME" 2>/dev/null
+    if wait_gone; then
+        mountpoint -q "$MNT" && umount -l "$MNT" 2>/dev/null
+        echo "vault-lock: closed (forced)"
+        exit 0
+    fi
+fi
+
+# --- last resort -----------------------------------------------------------
+if cryptsetup luksSuspend "$NAME" 2>/dev/null; then
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
+    echo "vault-lock: SUSPENDED - key wiped, I/O frozen, mount kept for resume"
+    exit 0
+fi
+
+echo "vault-lock: FAILED - mapping may still be active" >&2
+exit 1

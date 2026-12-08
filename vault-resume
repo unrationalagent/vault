@@ -1,0 +1,39 @@
+#!/bin/sh
+# vault-resume - reinstate the key after a luksSuspend, or mount a mapping
+# that is already active but not mounted.
+#
+# Root-owned helper, run as: sudo -n /usr/local/bin/vault-resume
+set -u
+PATH=/usr/bin:/usr/sbin:/bin:/sbin
+
+NAME=cryptdata
+MNT=/mnt/data
+
+suspended() {
+    k=$(lsblk -no KNAME "/dev/mapper/$NAME" 2>/dev/null)
+    [ -n "$k" ] && [ "$(cat "/sys/block/$k/dm/suspended" 2>/dev/null)" = 1 ]
+}
+
+if ! cryptsetup status "$NAME" >/dev/null 2>&1; then
+    echo "vault-resume: no mapping exists; use: vault open" >&2
+    exit 1
+fi
+
+if suspended; then
+    cryptsetup luksResume "$NAME" || exit 1
+fi
+
+if mountpoint -q "$MNT"; then
+    echo "vault-resume: resumed, still mounted at $MNT"
+    exit 0
+fi
+
+if ! mount -o rw,nosuid,nodev,noexec,noatime \
+        "/dev/mapper/$NAME" "$MNT"; then
+    echo "vault-resume: mount failed" >&2
+    exit 1
+fi
+
+chown gor:gor "$MNT" 2>/dev/null
+chmod 0700 "$MNT" 2>/dev/null
+echo "vault-resume: mounted at $MNT"

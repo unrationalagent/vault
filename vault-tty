@@ -1,0 +1,21 @@
+#!/bin/sh
+# vault-tty - run a root-owned vault helper inside a terminal window and keep
+# the window up long enough to read the result.
+#
+# Called by 'vault' as:  st -e /usr/local/bin/vault-tty /usr/local/bin/vault-open
+# The helper path is fixed by the caller; sudo -n fails fast instead of trying
+# to prompt (sxhkd has no controlling terminal).
+set -u
+helper=${1:?helper path required}
+
+sudo -n "$helper"
+rc=$?
+
+if [ "$rc" -eq 0 ]; then
+    printf "\nvault: ok - window closes in 2s\n"
+    sleep 2
+else
+    printf "\n[vault: failed (%s) - press Enter to close]\n" "$rc"
+    read -r _
+fi
+exit "$rc"

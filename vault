@@ -1,0 +1,134 @@
+#!/bin/sh
+# vault - front end for the encrypted data volume (PLEXTOR PX-256M5Pro).
+#
+#   vault open      unlock or resume, then mount; st prompts for the passphrase
+#   vault close     unmount and destroy the key; falls back to luksSuspend
+#   vault force     kill whatever holds the mount, then unmount and close
+#   vault resume    reinstate the key after a close fell back to suspend
+#   vault toggle    open if closed, close if open
+#   vault status    show state, mount options and free space
+#
+# Passphrases are typed into st (echo off), never into dmenu: this dmenu is
+# stock 5.4 and would display the passphrase on screen and inside an X window.
+set -u
+MNT=/mnt/data
+NAME=cryptdata
+TTY_HELPER=/usr/local/bin/vault-tty
+
+# luksSuspend leaves the mapping and the mount in place but wipes the key;
+# /sys/block/dm-N/dm/suspended is the only reliable way to see that state.
+suspended() {
+    k=$(lsblk -no KNAME "/dev/mapper/$NAME" 2>/dev/null)
+    [ -n "$k" ] && [ "$(cat "/sys/block/$k/dm/suspended" 2>/dev/null)" = 1 ]
+}
+
+is_open() {
+    mountpoint -q "$MNT" && ! suspended
+}
+
+osd() {
+    if command -v herbe >/dev/null 2>&1; then
+        herbe "$1" >/dev/null 2>&1
+    fi
+    return 0
+}
+
+run_st() {
+    bspc rule -a \* -o state=floating sticky=on 2>/dev/null
+    st -T vault -e "$TTY_HELPER" "$1"
+}
+
+case "${1:-status}" in
+open|mount)
+    if is_open; then
+        osd "vault: already open"
+        exit 0
+    fi
+    run_st /usr/local/bin/vault-open
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        osd "vault: open"
+    else
+        osd "vault: open FAILED"
+    fi
+    exit "$rc"
+    ;;
+
+close|lock|umount)
+    # Capture output: when called from sxhkd, stdout goes to /dev/tty1 and
+    # would scribble over the console. The OSD reports the real outcome.
+    out=$(sudo -n /usr/local/bin/vault-lock 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        osd "vault: LOCK FAILED"
+        exit 1
+    fi
+    if printf '%s' "$out" | grep -qi suspended; then
+        osd "vault: key wiped (mount kept)"
+    else
+        osd "vault: locked"
+    fi
+    exit 0
+    ;;
+
+force|hard)
+    # --force kills processes. If the caller's own shell is one of them, the
+    # pipe feeding the command substitution breaks, so log to a file instead.
+    log=$(mktemp 2>/dev/null) || log="/tmp/vault-force.$$"
+    sudo -n /usr/local/bin/vault-lock --force >"$log" 2>&1
+    rc=$?
+    out=$(cat "$log" 2>/dev/null)
+    rm -f "$log"
+    if [ "$rc" -ne 0 ]; then
+        osd "vault: FORCE FAILED"
+        exit 1
+    fi
+    if printf '%s' "$out" | grep -qi suspended; then
+        osd "vault: key wiped (mount kept)"
+    else
+        osd "vault: force closed"
+    fi
+    exit 0
+    ;;
+
+resume)
+    if ! [ -e "/dev/mapper/$NAME" ]; then
+        osd "vault: not open"
+        exit 1
+    fi
+    run_st /usr/local/bin/vault-resume
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        osd "vault: resumed"
+    else
+        osd "vault: resume FAILED"
+    fi
+    exit "$rc"
+    ;;
+
+toggle)
+    if is_open; then
+        exec "$0" close
+    else
+        exec "$0" open
+    fi
+    ;;
+
+status)
+    if [ -t 1 ]; then
+        exec sudo -n /usr/local/bin/vault-status
+    fi
+    # Launched from a keybind: no terminal to print into, so show a window.
+    bspc rule -a \* -o state=floating sticky=on 2>/dev/null
+    exec st -T vault-status -e sh -c '
+        sudo -n /usr/local/bin/vault-status
+        printf "\n[Enter to close]"
+        read -r _
+    '
+    ;;
+
+*)
+    echo "usage: vault {open|close|force|resume|toggle|status}" >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,58 @@
+#!/bin/sh
+# vault-open - unlock, resume, or just mount the encrypted data volume.
+#
+# Root-owned helper, installed to /usr/local/bin/vault-open and run as:
+#     sudo -n /usr/local/bin/vault-open
+# Takes no arguments (the sudoers rule grants it with none). cryptsetup reads
+# the passphrase from the controlling terminal with echo off, so it never
+# appears in argv, the environment, or shell history.
+set -u
+PATH=/usr/bin:/usr/sbin:/bin:/sbin
+
+NAME=cryptdata
+MNT=/mnt/data
+UUID=a5b5ab82-5ddc-48aa-aa95-38734dff7669
+
+# 1 = luksSuspend wiped the key and froze I/O; 0/absent = normal activation.
+suspended() {
+    k=$(lsblk -no KNAME "/dev/mapper/$NAME" 2>/dev/null)
+    [ -n "$k" ] && [ "$(cat "/sys/block/$k/dm/suspended" 2>/dev/null)" = 1 ]
+}
+
+# Resolve by LUKS UUID: sdX letters shuffle when drives are added or drop.
+DEV=$(blkid -U "$UUID" 2>/dev/null) || DEV=
+if [ -z "$DEV" ]; then
+    echo "vault-open: no LUKS device with UUID $UUID is present." >&2
+    echo "vault-open: check that the drive is connected and powered." >&2
+    exit 1
+fi
+
+if ! cryptsetup isLuks "$DEV" 2>/dev/null; then
+    echo "vault-open: $DEV is not a LUKS container - refusing." >&2
+    exit 1
+fi
+
+if ! cryptsetup status "$NAME" >/dev/null 2>&1; then
+    echo "Unlocking $DEV ..."
+    cryptsetup open "$DEV" "$NAME" || exit 1
+elif suspended; then
+    echo "Mapping is suspended; resuming ..."
+    cryptsetup luksResume "$NAME" || exit 1
+fi
+
+mkdir -p "$MNT"
+if mountpoint -q "$MNT"; then
+    echo "vault-open: mounted at $MNT"
+    exit 0
+fi
+
+if ! mount -o rw,nosuid,nodev,noexec,noatime "/dev/mapper/$NAME" "$MNT"; then
+    echo "vault-open: mount failed" >&2
+    exit 1
+fi
+
+chown gor:gor "$MNT" 2>/dev/null
+chmod 0700 "$MNT" 2>/dev/null
+
+echo "vault-open: mounted $MNT (nosuid,nodev,noexec,noatime)"
+exit 0

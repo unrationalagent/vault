@@ -1,0 +1,7 @@
+# Passwordless sudo for the fixed, root-owned vault helpers only.
+# "" means the command must be invoked with no arguments.
+#
+# Installed as /etc/sudoers.d/zz-vault, NOT /etc/sudoers.d/vault: sudo applies
+# the LAST matching entry, and %wheel ALL=(ALL:ALL) ALL in /etc/sudoers.d/wheel
+# (password required) would otherwise override every rule below.
+gor ALL=(root) NOPASSWD: /usr/local/bin/vault-open "", /usr/local/bin/vault-lock "", /usr/local/bin/vault-lock --force, /usr/local/bin/vault-status "", /usr/local/bin/vault-resume ""
